@@ -50,8 +50,12 @@
 #include <sys/stat.h>
 #include "sqlite3/sqlite3.h"
 
-#define DB_VERSION 21
+#define DB_VERSION 22
 #define PARSER_VERSION 16
+
+#define CREATE_DIRECTORY_READ "create table directory_read (cmdid integer not null, path text not null, signature blob not null, primary key(cmdid, path))"
+#define INDEX_DIRECTORY_READ "create index directory_read_path on directory_read(path)"
+#define DELETE_DIRECTORY_READ "create trigger delete_directory_read after delete on node begin delete from directory_read where cmdid=old.id; end"
 
 enum {
 	DB_BEGIN,
@@ -147,6 +151,9 @@ enum {
 	DB_CONFIG_SAVE,
 	DB_CONFIG_PENDING_SELECT,
 	DB_CONFIG_PENDING_CLEAR,
+	DB_DIRECTORY_READ_CLEAR,
+	DB_DIRECTORY_READ_INSERT,
+	DB_DIRECTORY_READ_SELECT,
 	DB_NUM_STATEMENTS
 };
 
@@ -337,6 +344,9 @@ int tup_db_create(int db_sync, int memory_db)
 		"create table command_config (id integer primary key not null, hash blob, pending integer not null default 0)",
 		"create index command_config_pending on command_config(pending) where pending=1",
 		"create trigger delete_command_config after delete on node begin delete from command_config where id=old.id; end",
+		CREATE_DIRECTORY_READ,
+		INDEX_DIRECTORY_READ,
+		DELETE_DIRECTORY_READ,
 		"create index normal_index2 on normal_link(to_id)",
 		"create index sticky_index2 on sticky_link(to_id)",
 		"create index group_index2 on group_link(cmdid)",
@@ -702,6 +712,16 @@ static int version_check(void)
 				"create index command_config_pending on command_config(pending) where pending=1",
 				"create trigger delete_command_config after delete on node begin delete from command_config where id=old.id; end",
 				"insert into command_config(id, pending) select id, 1 from node where type=1",
+			}
+		},
+		{
+			/* Upgrade to version 22 */
+			"Track project directory listings. Commands will be rebuilt once to discover listing dependencies.",
+			{
+				CREATE_DIRECTORY_READ,
+				INDEX_DIRECTORY_READ,
+				DELETE_DIRECTORY_READ,
+				"insert or ignore into modify_list select id from node where type=1",
 			}
 		},
 	};
@@ -5170,6 +5190,89 @@ static int config_statement(int id, const char *sql, tupid_t tupid)
 error:
 	fprintf(stderr, "SQL error: %s\nStatement was: %s\n", sqlite3_errmsg(tup_db), sql);
 	return -1;
+}
+
+int tup_db_save_directory_reads(tupid_t cmdid, const struct directory_read_head *reads)
+{
+	const struct directory_read *read;
+	sqlite3_stmt **stmt = &stmts[DB_DIRECTORY_READ_INSERT];
+	const char *sql = "insert into directory_read(cmdid, path, signature) values(?, ?, ?)";
+
+	if(config_statement(DB_DIRECTORY_READ_CLEAR,
+		"delete from directory_read where cmdid=?", cmdid) < 0)
+		return -1;
+	LIST_FOREACH(read, reads, list) {
+		int rc;
+		if(!*stmt && sqlite3_prepare_v2(tup_db, sql, -1, stmt, NULL) != SQLITE_OK)
+			goto error;
+		if(sqlite3_bind_int64(*stmt, 1, cmdid) != SQLITE_OK ||
+		   sqlite3_bind_text(*stmt, 2, read->path, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+		   sqlite3_bind_blob(*stmt, 3, read->signature, sizeof(read->signature), SQLITE_TRANSIENT) != SQLITE_OK)
+			goto error;
+		rc = sqlite3_step(*stmt);
+		if(msqlite3_reset(*stmt) != SQLITE_OK || rc != SQLITE_DONE)
+			goto error;
+	}
+	return 0;
+error:
+	fprintf(stderr, "SQL error saving directory listings: %s\n", sqlite3_errmsg(tup_db));
+	return -1;
+}
+
+int tup_db_check_directory_reads(void)
+{
+	sqlite3_stmt **stmt = &stmts[DB_DIRECTORY_READ_SELECT];
+	const char *sql = "select path, cmdid, signature from directory_read order by path";
+	struct tupid_entries changed = {NULL};
+	struct tupid_tree *cmd;
+	unsigned char signature[TUP_DIR_SIGNATURE_SIZE];
+	char *previous_path = NULL;
+	int missing = 1;
+	int rc;
+	int result = -1;
+
+	transaction_check("%s", sql);
+	if(!*stmt && sqlite3_prepare_v2(tup_db, sql, -1, stmt, NULL) != SQLITE_OK)
+		goto error;
+	while((rc = sqlite3_step(*stmt)) == SQLITE_ROW) {
+		const char *path = (const char *)sqlite3_column_text(*stmt, 0);
+		if(!path)
+			goto error;
+		if(!previous_path || strcmp(previous_path, path) != 0) {
+			free(previous_path);
+			previous_path = strdup(path);
+			if(!previous_path) {
+				perror("strdup");
+				goto out;
+			}
+			missing = tup_dir_signature(path, signature);
+		}
+		if(missing || sqlite3_column_bytes(*stmt, 2) != sizeof(signature) ||
+		   memcmp(signature, sqlite3_column_blob(*stmt, 2), sizeof(signature)) != 0) {
+			if(tupid_tree_add_dup(&changed, sqlite3_column_int64(*stmt, 1)) < 0)
+				goto out;
+		}
+	}
+	if(rc != SQLITE_DONE)
+		goto error;
+	result = 0;
+	goto out;
+error:
+	fprintf(stderr, "SQL error checking directory listings: %s\n", sqlite3_errmsg(tup_db));
+out:
+	free(previous_path);
+	if(*stmt && msqlite3_reset(*stmt) != SQLITE_OK)
+		result = -1;
+	if(result == 0) {
+		RB_FOREACH(cmd, tupid_entries, &changed) {
+			if(tup_db_add_modify_list(cmd->tupid) < 0) {
+				result = -1;
+				break;
+			}
+		}
+	}
+	free_tupid_tree(&changed);
+	return result;
 }
 
 int tup_db_env_changed(tupid_t tupid)

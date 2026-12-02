@@ -15,12 +15,14 @@ create table command_env (id integer primary key not null, hash blob, pending in
 create index command_env_pending on command_env(pending) where pending=1;
 create trigger delete_command_env after delete on node begin delete from command_env where id=old.id; end;
 insert into command_env select id, hash, 1 from command_config;
+drop trigger delete_directory_read;
+drop table directory_read;
 drop trigger delete_command_config;
 drop table command_config;
 update config set rval=20 where lval='db_version';
 HERE
 update > .tup/upgrade-output
-grep 'Updating tup database from version 20 to 21' .tup/upgrade-output
+grep 'Updating tup database from version 20 to 22' .tup/upgrade-output
 grep 'echo original' .tup/upgrade-output
 check_exist .tup/db_backup_20
 sqlite3 .tup/db "select count(*) from command_config where length(hash)=32 and pending=0" | grep '^1$'
