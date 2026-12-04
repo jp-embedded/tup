@@ -1641,13 +1641,15 @@ static int process_update_nodes(int argc, char **argv, int *num_pruned)
 	struct graph g;
 	int rc = 0;
 
-	if(tup_db_begin() < 0 || tup_db_check_directory_reads() < 0)
+	if(tup_db_begin() < 0)
 		return -1;
 	if(create_graph(&g, TUP_NODE_CMD) < 0)
 		return -1;
 	if(tup_db_select_node_by_flags(build_graph_non_transient_cb, &g, TUP_FLAGS_MODIFY) < 0)
 		return -1;
-	if(tup_db_select_config_commands(build_graph_configuration_cb, &g, 1) < 0)
+	if(tup_db_select_config_commands(build_graph_recheck_cb, &g, 1) < 0)
+		return -1;
+	if(tup_db_select_changed_directory_reads(build_graph_recheck_cb, &g) < 0)
 		return -1;
 
 	/* Commands in the transient list have to be processed, and we have to
@@ -1767,13 +1769,13 @@ static int check_update_todo(int argc, char **argv)
 	int stuff_todo = 0;
 	int num_pruned = 0;
 
-	if(tup_db_check_directory_reads() < 0)
-		return -1;
 	if(create_graph(&g, TUP_NODE_CMD) < 0)
 		return -1;
 	if(tup_db_select_node_by_flags(build_graph_cb, &g, TUP_FLAGS_MODIFY) < 0)
 		return -1;
-	if(tup_db_select_config_commands(build_graph_configuration_cb, &g, 0) < 0)
+	if(tup_db_select_config_commands(build_graph_recheck_cb, &g, 0) < 0)
+		return -1;
+	if(tup_db_select_changed_directory_reads(build_graph_recheck_cb, &g) < 0)
 		return -1;
 	if(build_graph(&g) < 0)
 		return -1;
@@ -2134,12 +2136,12 @@ static int modify_outputs(struct node *n)
 	struct edge *e;
 	int rc = 0;
 
-	/* A configuration-only partial update may have pruned consumers without
+	/* A recheck-only partial update may have pruned consumers without
 	 * marking them modified. Once an output actually changes, persist all of
 	 * its normal command dependencies, including those outside this graph.
 	 * Transient cleanup is not an input change: its consumers already ran.
 	 */
-	if(n->configuration_only && n->transient != TRANSIENT_DELETE &&
+	if(n->recheck_only && n->transient != TRANSIENT_DELETE &&
 	   tup_db_select_node_by_link(modify_command_cb, NULL, n->tnode.tupid) < 0)
 		return -1;
 
